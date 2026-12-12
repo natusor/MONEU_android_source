@@ -1,0 +1,16 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- Copyright (c) 2025-2026 natusor (MONEU)
+     Distributed under the MIT software license
+
+     The small icon in the status bar. The system paints it one flat colour,
+     so the shape is a solid coin with the letter cut out of it. -->
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    android:width="24dp"
+    android:height="24dp"
+    android:viewportWidth="24"
+    android:viewportHeight="24">
+    <path
+        android:fillColor="#FFFFFFFF"
+        android:fillType="evenOdd"
+        android:pathData="M2,12 A10,10 0 1 0 22,12 A10,10 0 1 0 2,12 Z M8.0,16.4 L8.0,7.6 L10.4,7.6 L12.0,11.6 L13.6,7.6 L16.0,7.6 L16.0,16.4 L14.3,16.4 L14.3,11.5 L12.7,15.3 L11.3,15.3 L9.7,11.5 L9.7,16.4 Z" />
+</vector>
