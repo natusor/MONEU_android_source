@@ -1493,18 +1493,17 @@ uint64_t ChainState::GetMedianTimePastLocked(const bytes32& blockHash) const
     return times[times.size() / 2];
 }
 
+// On the active chain when the chain holds this block at the height its
+// index entry records. Genesis is left out, the caller handles it itself.
 bool ChainState::IsOnActiveChainLocked(const bytes32& blockHash) const
 {
-    bytes32 cursor = mBestChain.blockHash;
-    uint32_t height = mBestChain.height;
-    while (height > 0) {
-        if (cursor == blockHash) return true;
-        BlockIndexEntry e;
-        if (!mBlockData->ReadBlockIndex(cursor, e)) return false;
-        cursor = e.hashPrev;
-        height--;
-    }
-    return false;
+    BlockIndexEntry e;
+    if (!mBlockData->ReadBlockIndex(blockHash, e)) return false;
+    if (e.nHeight == 0 || e.nHeight > mBestChain.height) return false;
+
+    bytes32 active;
+    if (!GetBlockHashByHeightLocked(e.nHeight, active)) return false;
+    return active == blockHash;
 }
 
 bool ChainState::HasBlock(
