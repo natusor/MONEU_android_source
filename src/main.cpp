@@ -722,6 +722,233 @@ static void SyncMempoolWithChain(MoneuNode& node)
     }
 }
 
+// Blocks a new node may be handed in one file instead of asking the network
+// for them. The file sits in the data directory and holds the active chain
+// from genesis up to a checkpoint, each block framed as in the block files.
+//
+// The file is read twice. The first pass feeds nothing to the chain. It
+// follows the headers from genesis, each naming the one before it, and
+// requires every checkpoint on the way to match and the last block to be a
+// checkpoint itself. A file that passes is the checkpointed chain and no
+// other, so the node is never left holding blocks of a foreign history.
+//
+// The second pass hands every block to AcceptBlock, the way a block from a
+// peer is handed over, so proof of work, linkage, transactions and leaves
+// are all checked in full. Blocks already held are passed over, so an
+// interrupted run picks up where it stopped. Whatever is missing afterwards
+// comes from the network.
+static const char* const BOOTSTRAP_FILE_NAME = "bootstrap.dat";
+
+// 1 when a block was read, 0 at a clean end of the file, -1 when damaged.
+static int ReadBootstrapRecord(std::ifstream& file, Block& block,
+                               std::string& reason)
+{
+    uint8_t frame[8];
+    file.read(reinterpret_cast<char*>(frame), sizeof(frame));
+    const std::streamsize got = file.gcount();
+    if (got == 0) return 0;
+    if (got != static_cast<std::streamsize>(sizeof(frame))) {
+        reason = "the file ends inside a record";
+        return -1;
+    }
+    if (!NetParams::VerifyNetworkMagic(frame)) {
+        reason = "a record does not start with the network magic";
+        return -1;
+    }
+
+    const uint32_t size =
+        static_cast<uint32_t>(frame[4]) |
+        (static_cast<uint32_t>(frame[5]) << 8) |
+        (static_cast<uint32_t>(frame[6]) << 16) |
+        (static_cast<uint32_t>(frame[7]) << 24);
+    if (size == 0 || size > NetParams::MAX_BLOCK_SIZE) {
+        reason = "a record has an impossible size";
+        return -1;
+    }
+
+    std::vector<uint8_t> data(size);
+    file.read(reinterpret_cast<char*>(data.data()), size);
+    if (file.gcount() != static_cast<std::streamsize>(size)) {
+        reason = "the file ends inside a block";
+        return -1;
+    }
+
+    try {
+        block = Block::Deserialize(data);
+    } catch (const std::exception&) {
+        reason = "a block cannot be read";
+        return -1;
+    }
+    return 1;
+}
+
+// The first pass. False with an empty reason means shutdown was requested.
+static bool BootstrapFileIsCheckpointedChain(const fs::path& path,
+                                             uint32_t& lastHeightOut,
+                                             std::string& reason)
+{
+    std::ifstream file(path.string(), std::ios::binary);
+    if (!file.is_open()) {
+        reason = "the file cannot be opened";
+        return false;
+    }
+
+    bool any = false;
+    uint32_t lastHeight = 0;
+    bytes32 lastHash;
+    lastHash.fill(0);
+
+    for (;;) {
+        if (gShutdown) {
+            reason.clear();
+            return false;
+        }
+
+        Block block;
+        const int got = ReadBootstrapRecord(file, block, reason);
+        if (got < 0) return false;
+        if (got == 0) break;
+
+        const BlockHeader& hdr = block.GetHeader();
+        const bytes32 blockHash = hdr.GetHash();
+        const uint32_t height = hdr.GetHeight();
+
+        if (!any) {
+            if (height != 0 || blockHash != NetParams::GetGenesisHash()) {
+                reason = "the file does not start with the genesis block";
+                return false;
+            }
+        } else if (height != lastHeight + 1 ||
+                   hdr.GetPrevBlockHash() != lastHash) {
+            reason = "the block after height " + std::to_string(lastHeight) +
+                     " does not follow it";
+            return false;
+        }
+
+        if (NetParams::IsCheckpoint(height) &&
+            blockHash != NetParams::GetCheckpointHash(height)) {
+            reason = "the block at height " + std::to_string(height) +
+                     " is not the checkpointed one";
+            return false;
+        }
+
+        any = true;
+        lastHeight = height;
+        lastHash = blockHash;
+    }
+
+    if (!any || lastHeight == 0 || !NetParams::IsCheckpoint(lastHeight)) {
+        reason = "the file does not end at a checkpoint";
+        return false;
+    }
+
+    lastHeightOut = lastHeight;
+    return true;
+}
+
+static void LoadBootstrapFile(MoneuNode& node)
+{
+    if (!node.chainState || !node.dataDir) return;
+
+    const fs::path path = node.dataDir->GetDataDir() / BOOTSTRAP_FILE_NAME;
+    boost::system::error_code ec;
+    if (!fs::is_regular_file(path, ec)) return;
+
+    LOG_INFO("Bootstrap: checking " + path.string());
+
+    uint32_t lastHeight = 0;
+    std::string stopped;
+    if (!BootstrapFileIsCheckpointedChain(path, lastHeight, stopped)) {
+        if (stopped.empty()) return;
+        LOG_WARN("Bootstrap: the file is not used: " + stopped +
+                 ". The network supplies the blocks");
+        fs::remove(path, ec);
+        return;
+    }
+
+    LOG_INFO("Bootstrap: the file holds the chain up to the checkpoint at "
+             "height " + std::to_string(lastHeight) + ", reading blocks");
+
+    uint32_t added = 0;
+    bool interrupted = false;
+    bool keepFile = false;
+    auto lastUpdate = std::chrono::steady_clock::now();
+
+    try {
+        std::ifstream file(path.string(), std::ios::binary);
+        if (!file.is_open()) {
+            LOG_WARN("Bootstrap: cannot open " + path.string());
+            return;
+        }
+
+        for (;;) {
+            if (gShutdown) {
+                interrupted = true;
+                break;
+            }
+
+            Block block;
+            const int got = ReadBootstrapRecord(file, block, stopped);
+            if (got <= 0) break;
+
+            const BlockHeader& hdr = block.GetHeader();
+            const bytes32 blockHash = hdr.GetHash();
+            const uint32_t height = hdr.GetHeight();
+
+            if (!node.chainState->HasBlock(blockHash)) {
+                if (!node.chainState->AcceptBlock(block)) {
+                    stopped = "the block at height " +
+                              std::to_string(height) + " was refused";
+                    break;
+                }
+                SyncMempoolWithChain(node);
+                ++added;
+            }
+
+            if (height % 5000 == 0 && height != 0) {
+                LOG_INFO("Bootstrap: height " + std::to_string(height));
+            }
+
+            const auto now = std::chrono::steady_clock::now();
+            if (node.connManager &&
+                now - lastUpdate >= std::chrono::seconds(5)) {
+                node.connManager->UpdateBestChain(
+                    node.chainState->GetHeight(),
+                    0,
+                    node.chainState->GetBestBlockHash());
+                lastUpdate = now;
+            }
+        }
+    } catch (const std::exception& e) {
+        // A disk or database failure says nothing about the file, so it is
+        // kept for the next start.
+        stopped = std::string("error: ") + e.what();
+        keepFile = true;
+    }
+
+    if (interrupted) {
+        LOG_INFO("Bootstrap: interrupted at height " +
+                 std::to_string(node.chainState->GetHeight()) +
+                 ", it continues at the next start");
+        return;
+    }
+
+    if (stopped.empty()) {
+        LOG_INFO("Bootstrap: finished at height " +
+                 std::to_string(node.chainState->GetHeight()) + ", " +
+                 std::to_string(added) + " block(s) added");
+    } else {
+        LOG_WARN("Bootstrap: stopped at height " +
+                 std::to_string(node.chainState->GetHeight()) + " after " +
+                 std::to_string(added) + " block(s): " + stopped +
+                 ". The network supplies the rest");
+    }
+
+    if (!keepFile) {
+        fs::remove(path, ec);
+    }
+}
+
 #ifdef MONEU_SINGLE_EXE
 #include "app/cli_exit.h"
 #include <io.h>
@@ -1591,6 +1818,8 @@ int main(int argc, char* argv[]) {
             NotifyStartupComplete();
             DetachStandardOutput();
         }
+
+        LoadBootstrapFile(node);
 
         auto chainSyncInterval = std::chrono::seconds(5);
         auto lastSync = std::chrono::steady_clock::now();

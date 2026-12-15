@@ -5,6 +5,7 @@
 #define MONEU_MI_NODEHOST_H
 
 #include <QObject>
+#include <QString>
 
 #include <atomic>
 #include <string>
@@ -12,6 +13,10 @@
 #include <vector>
 
 namespace mi {
+
+// Copies the bootstrap file into a data directory that holds no blocks yet.
+// True when the file was put in place.
+bool PlaceBootstrapFile(const std::string& dataDir, const QString& source);
 
 // Runs the node inside this process on its own thread, the way bitcoin-qt
 // does, unless a node already answers on the control port. Then MI only

@@ -40,6 +40,22 @@ std::vector<uint8_t> BuildAuthHeader(const std::vector<uint8_t>& salt,
     return header;
 }
 
+// Bytes one input adds to a signed transaction: the input itself and the
+// leaf proofs that signing attaches to it.
+size_t SignedInputBytes() {
+    size_t depth = 0;
+    uint32_t leaves = NetParams::NOISE_LEAF_COUNT_VALUE;
+    while (leaves > 1) { leaves >>= 1; ++depth; }
+    const size_t proof = 4 + 32 + 32 + 4 + depth * 32 + depth;
+    bytes32 zeroHash;
+    zeroHash.fill(0);
+    bytes64 zeroSig;
+    zeroSig.fill(0);
+    const TxInput bare(zeroHash, 0, zeroHash, zeroSig);
+    return bare.GetSerializedSize(true) + 4 +
+           proof * NetParams::NOISE_PROOFS_PER_INPUT;
+}
+
 }
 
 WalletManager::WalletManager(const DataDir& dataDir)
@@ -719,14 +735,68 @@ Transaction WalletManager::CreateTransaction(
     std::vector<std::pair<storage::OutPoint,
                           storage::Coin>> selected;
 
+    // Spend the largest coins first. Every input carries its own leaf
+    // proofs and a transaction may not exceed MAX_TX_SIZE, so only a
+    // limited number of coins fits into one transaction. Taking the
+    // biggest ones lets a single transaction carry the most value.
+    std::sort(spendable.begin(), spendable.end(),
+              [](const std::pair<storage::OutPoint, storage::Coin>& a,
+                 const std::pair<storage::OutPoint, storage::Coin>& b) {
+                  if (a.second.value != b.second.value)
+                      return a.second.value > b.second.value;
+                  if (a.first.txHash != b.first.txHash)
+                      return a.first.txHash < b.first.txHash;
+                  return a.first.index < b.first.index;
+              });
+
+    // Room is kept for the payment, the change and the message.
+    size_t fixedBytes = Transaction().GetSerializedSize(true) +
+        2 * TxOutput(amount, toPubkeyHash).GetSerializedSize();
+    if (message != NULL && !message->empty()) {
+        fixedBytes +=
+            TxOutput(0, CreateNullData(*message)).GetSerializedSize();
+    }
+    const size_t inputBytes = SignedInputBytes();
+    size_t maxInputs = (Transaction::MAX_TX_SIZE - fixedBytes) / inputBytes;
+    if (maxInputs > Transaction::MAX_INPUTS) {
+        maxInputs = Transaction::MAX_INPUTS;
+    }
+
+    int64_t total = 0;
+    for (const auto& utxo : spendable) {
+        total += utxo.second.value;
+    }
+
     for (const auto& utxo : spendable) {
         if (collected >= needed) break;
+        if (selected.size() >= maxInputs) break;
         selected.push_back(utxo);
         collected += utxo.second.value;
     }
 
     if (collected < needed) {
-        if (pendingChange > 0 && collected + pendingChange >= needed) {
+        if (total >= needed) {
+            // The funds are there but spread over more coins than one
+            // transaction can hold. Say how much fits instead of letting
+            // validation reject the transaction for its size.
+            int64_t sizeFee = static_cast<int64_t>(
+                fixedBytes + selected.size() * inputBytes) *
+                NetParams::MIN_FEE_PER_BYTE;
+            if (sizeFee < fee) sizeFee = fee;
+            int64_t most = collected - sizeFee;
+            if (most < 0) most = 0;
+            char mostText[48];
+            std::snprintf(mostText, sizeof(mostText), "%lld.%08lld",
+                          static_cast<long long>(most / NetParams::COIN),
+                          static_cast<long long>(most % NetParams::COIN));
+            throw WalletError(
+                "This amount needs more coins than one transaction can "
+                "hold. One transaction can spend " +
+                std::to_string(maxInputs) + " coins and the largest amount "
+                "this wallet can send in one transaction now is " +
+                mostText + " MONEU. Send the amount in several transactions");
+        }
+        if (pendingChange > 0 && total + pendingChange >= needed) {
             char pendingText[48];
             std::snprintf(pendingText, sizeof(pendingText), "%lld.%08lld",
                           static_cast<long long>(pendingChange / NetParams::COIN),

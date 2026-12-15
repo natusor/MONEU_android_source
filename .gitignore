@@ -19,3 +19,4 @@ moneu.conf
 wallet.dat
 noise.dat
 __pycache__/
+src/mi/android/assets/bootstrap.dat

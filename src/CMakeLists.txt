@@ -101,6 +101,34 @@ target_link_libraries(moneu-test-noise
     Threads::Threads
 )
 
+if(NOT ANDROID)
+    add_executable(moneu-bootstrap
+        moneu-bootstrap.cpp
+    )
+    target_include_directories(moneu-bootstrap PRIVATE
+        ${CMAKE_SOURCE_DIR}/src
+        ${CMAKE_SOURCE_DIR}/src/crypto
+    )
+    target_link_libraries(moneu-bootstrap
+        -Wl,--start-group
+        moneu_node
+        moneu_validation
+        moneu_storage
+        moneu_consensus
+        moneu_primitives
+        moneu_wallet
+        moneu_crypto
+        moneu_chainparams
+        ${LEVELDB_LIBRARY}
+        -Wl,--end-group
+        ${Boost_LIBRARIES}
+        ${OPENSSL_LIBRARIES}
+        ${PLATFORM_LIBRARIES}
+        Threads::Threads
+        ${CMAKE_DL_LIBS}
+    )
+endif()
+
 if(WIN32)
     enable_language(RC)
     add_executable(moneu
